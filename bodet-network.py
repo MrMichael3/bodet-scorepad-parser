@@ -5,6 +5,16 @@ import time
 import configparser
 import requests
 
+"""
+TODO:
+    - strafen hintergründe einfügen
+    - cmd öffnen wenn programm läuft
+    - stream deck button
+    - unnötiges löschen
+    - prüfen wie stabil es läuft
+    - delay verringern 
+
+"""
 
 # Load configuration from file
 config = configparser.ConfigParser()
@@ -98,6 +108,19 @@ if PROCESS_DELAY_TENTHS < 1:
 
 # === vMix API Updater ===
 def update_vmix_field(field_name, value):
+    if not USE_VMIX:
+        return  # vMix deaktiviert, nichts tun
+
+    try:
+        # Test-Verbindung nur einmal pro Start oder bei Bedarf
+        test_response = requests.get(f"http://{VMIX_HOST}:{VMIX_PORT}/api/", timeout=0.3)
+        if test_response.status_code != 200:
+            print(f"[vMix] Nicht erreichbar, überspringe Update für {field_name}")
+            return
+    except requests.RequestException:
+        print(f"[vMix] Nicht erreichbar, überspringe Update für {field_name}")
+        return
+    
     try:
         function = "SetText"
 
