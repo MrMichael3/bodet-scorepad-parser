@@ -6,10 +6,11 @@ import configparser
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+import os
 
 """
 TODO:
-    - strafen hintergründe einfügen
+    - strafen hintergründe einfügen ✓ (using individual image switching)
     - cmd öffnen wenn programm läuft
     - stream deck button
     - unnötiges löschen
@@ -36,6 +37,9 @@ USE_VMIX = config.getboolean("vMix", "enabled", fallback=False)
 VMIX_HOST = config.get("vMix", "host", fallback="localhost")
 VMIX_PORT = config.getint("vMix", "port", fallback=8088)
 VMIX_INPUT = config.get("vMix", "input", fallback="Scoreboard")
+
+# Graphics folder path
+GRAPHICS_FOLDER = config.get("vMix", "graphics_folder", fallback="C:/vMix/graphics/")
 
 FIELD_HOME_SCORE = config.get("vMixFields", "home_score", fallback="TxtHomeScore.Text")
 FIELD_AWAY_SCORE = config.get("vMixFields", "away_score", fallback="TxtAwayScore.Text")
@@ -76,13 +80,21 @@ FIELD_AWAY_PEN2_COLON = config.get("vMixFields", "away_pen2_colon", fallback="Tx
 FIELD_AWAY_PEN2_S10 = config.get("vMixFields", "away_pen2_s10", fallback="TxtAwayPen2S10.Text")
 FIELD_AWAY_PEN2_S01 = config.get("vMixFields", "away_pen2_s01", fallback="TxtAwayPen2S01.Text")
 
-# Hintergrund Farbe für Strafen
-FIELD_HOME_PEN1_FILL = config.get("vMixFields", "home_pen1_fill", fallback="RectHomePen1.FillColor")
-FIELD_HOME_PEN2_FILL = config.get("vMixFields", "home_pen2_fill", fallback="RectHomePen2.FillColor")
-FIELD_AWAY_PEN1_FILL = config.get("vMixFields", "away_pen1_fill", fallback="RectAwayPen1.FillColor")
-FIELD_AWAY_PEN2_FILL = config.get("vMixFields", "away_pen2_fill", fallback="RectAwayPen2.FillColor")
-COLOR_ACTIVE = "#FFF000FF"     # Gelb, 100% sichtbar
-COLOR_INACTIVE = "#FFF00000"   # Transparent
+# CHANGED: Image fields for penalty boxes - using image elements instead of rectangles
+FIELD_HOME_PEN1_IMAGE = config.get("vMixFields", "home_pen1_image", fallback="ImgHomePen1")
+FIELD_HOME_PEN2_IMAGE = config.get("vMixFields", "home_pen2_image", fallback="ImgHomePen2")
+FIELD_AWAY_PEN1_IMAGE = config.get("vMixFields", "away_pen1_image", fallback="ImgAwayPen1")
+FIELD_AWAY_PEN2_IMAGE = config.get("vMixFields", "away_pen2_image", fallback="ImgAwayPen2")
+
+# CHANGED: Individual image file paths for each penalty position
+HOME_PEN1_ACTIVE = os.path.join(GRAPHICS_FOLDER, "penalty_home1_active")
+HOME_PEN1_INACTIVE = os.path.join(GRAPHICS_FOLDER, "penalty_home1_inactive")
+HOME_PEN2_ACTIVE = os.path.join(GRAPHICS_FOLDER, "penalty_home2_active")
+HOME_PEN2_INACTIVE = os.path.join(GRAPHICS_FOLDER, "penalty_home2_inactive")
+AWAY_PEN1_ACTIVE = os.path.join(GRAPHICS_FOLDER, "penalty_away1_active")
+AWAY_PEN1_INACTIVE = os.path.join(GRAPHICS_FOLDER, "penalty_away1_inactive")
+AWAY_PEN2_ACTIVE = os.path.join(GRAPHICS_FOLDER, "penalty_away2_active")
+AWAY_PEN2_INACTIVE = os.path.join(GRAPHICS_FOLDER, "penalty_away2_inactive")
 
 # CHANGED: Global connection state variable to avoid repeated connection tests
 VMIX_CONNECTION_STATUS = None
@@ -193,9 +205,9 @@ def update_vmix_field(field_name, value):
         # CHANGED: Mark connection as failed for next check
         VMIX_CONNECTION_STATUS = False
 
-# NEW: Batch update function to reduce HTTP overhead
+# CHANGED: Batch update function to handle SetText and SetImage functions
 def update_vmix_fields_batch(field_updates):
-    """NEW: Update multiple fields with minimal HTTP overhead"""
+    """UPDATED: Handle SetText and SetImage functions for batch updates"""
     if not USE_VMIX or not field_updates:
         return
 
@@ -207,10 +219,18 @@ def update_vmix_fields_batch(field_updates):
         successful_updates = 0
         
         for field_name, value in field_updates.items():
+            # Determine function based on field type
             function = "SetText"
-            if "FillColor" in field_name or "Fill" in field_name:
+            
+            # CHANGED: Image fields use SetImage
+            if field_name in [FIELD_HOME_PEN1_IMAGE, FIELD_HOME_PEN2_IMAGE, 
+                            FIELD_AWAY_PEN1_IMAGE, FIELD_AWAY_PEN2_IMAGE]:
+                function = "SetImage"
+                print(f"[IMAGE] Switching {field_name} to: {os.path.basename(value)}")
+            # Handle color fields if any remain (for other elements)
+            elif "FillColor" in field_name or "Color" in field_name:
                 function = "SetColor"
-
+            
             response = session.get(
                 f"http://{VMIX_HOST}:{VMIX_PORT}/api/",
                 params={
@@ -225,10 +245,10 @@ def update_vmix_fields_batch(field_updates):
             if response.status_code == 200:
                 successful_updates += 1
             else:
-                print(f"[vMix] Fehler bei {field_name}: HTTP {response.status_code}")
+                print(f"[vMix] Fehler bei {field_name} ({function}): HTTP {response.status_code}")
         
-        # CHANGED: Debug output to show batching efficiency
-        if len(field_updates) > 1:
+        # CHANGED: Only show batch update message for large batches
+        if len(field_updates) > 5:
             print(f"[vMix] Batch update: {successful_updates}/{len(field_updates)} fields updated")
             
     except Exception as e:
@@ -268,11 +288,12 @@ def update_vmix_clock_and_score(time_str, period, home_score, guest_score):
     except Exception as e:
         print("[vMix] Fehler beim Update der Felder:", e)
 
+# CHANGED: Completely rewritten penalty function using individual image switching
 def update_vmix_penalties():
-    """CHANGED: Optimized to use batch updates"""
+    """UPDATED: Use individual image switching for each penalty box"""
     try:
-        def prepare_penalty_updates(active, time_str, m10, m01, colon, s10, s01, fill_field):
-            """CHANGED: Prepare updates as dictionary entries instead of immediate calls"""
+        def prepare_penalty_updates(active, time_str, m10, m01, colon, s10, s01, image_field, active_image, inactive_image):
+            """Prepare updates for penalty time display and individual image switching"""
             updates = {}
             if active and time_str and ":" in time_str:
                 minutes, seconds = time_str.split(":")
@@ -281,19 +302,19 @@ def update_vmix_penalties():
                 updates[colon] = ":"
                 updates[s10] = seconds[0]
                 updates[s01] = seconds[1]
-                # CHANGED: Include color update in the same batch
-                updates[fill_field] = COLOR_ACTIVE
+                # CHANGED: Show yellow box using specific active image
+                updates[image_field] = active_image
             else:
-                # Alles leeren
+                # Clear time display
                 updates[m10] = ""
                 updates[m01] = ""
                 updates[colon] = ""
                 updates[s10] = ""
                 updates[s01] = ""
-                updates[fill_field] = COLOR_INACTIVE
+                # CHANGED: Hide box using specific inactive image
+                updates[image_field] = inactive_image
             return updates
 
-        # CHANGED: Collect all penalty updates in one dictionary
         all_updates = {}
         
         home_p1 = status["Penalties"]["HomeTeam"]["Player1"]
@@ -301,39 +322,46 @@ def update_vmix_penalties():
         guest_p1 = status["Penalties"]["GuestTeam"]["Player1"]
         guest_p2 = status["Penalties"]["GuestTeam"]["Player2"]
 
-        # Heimteam Strafen - collect updates
+        # CHANGED: Use individual images for each penalty box
         all_updates.update(prepare_penalty_updates(
             home_p1["HPP1-active"], home_p1["HPP1-Time"],
             FIELD_HOME_PEN1_M10, FIELD_HOME_PEN1_M01, FIELD_HOME_PEN1_COLON, 
-            FIELD_HOME_PEN1_S10, FIELD_HOME_PEN1_S01, FIELD_HOME_PEN1_FILL
+            FIELD_HOME_PEN1_S10, FIELD_HOME_PEN1_S01, FIELD_HOME_PEN1_IMAGE,
+            HOME_PEN1_ACTIVE, HOME_PEN1_INACTIVE
         ))
         
         all_updates.update(prepare_penalty_updates(
             home_p2["HPP2-active"], home_p2["HPP2-Time"],
             FIELD_HOME_PEN2_M10, FIELD_HOME_PEN2_M01, FIELD_HOME_PEN2_COLON, 
-            FIELD_HOME_PEN2_S10, FIELD_HOME_PEN2_S01, FIELD_HOME_PEN2_FILL
+            FIELD_HOME_PEN2_S10, FIELD_HOME_PEN2_S01, FIELD_HOME_PEN2_IMAGE,
+            HOME_PEN2_ACTIVE, HOME_PEN2_INACTIVE
         ))
 
-        # Gastteam Strafen - collect updates
         all_updates.update(prepare_penalty_updates(
             guest_p1["GPP1-active"], guest_p1["GPP1-Time"],
             FIELD_AWAY_PEN1_M10, FIELD_AWAY_PEN1_M01, FIELD_AWAY_PEN1_COLON, 
-            FIELD_AWAY_PEN1_S10, FIELD_AWAY_PEN1_S01, FIELD_AWAY_PEN1_FILL
+            FIELD_AWAY_PEN1_S10, FIELD_AWAY_PEN1_S01, FIELD_AWAY_PEN1_IMAGE,
+            AWAY_PEN1_ACTIVE, AWAY_PEN1_INACTIVE
         ))
         
         all_updates.update(prepare_penalty_updates(
             guest_p2["GPP2-active"], guest_p2["GPP2-Time"],
             FIELD_AWAY_PEN2_M10, FIELD_AWAY_PEN2_M01, FIELD_AWAY_PEN2_COLON, 
-            FIELD_AWAY_PEN2_S10, FIELD_AWAY_PEN2_S01, FIELD_AWAY_PEN2_FILL
+            FIELD_AWAY_PEN2_S10, FIELD_AWAY_PEN2_S01, FIELD_AWAY_PEN2_IMAGE,
+            AWAY_PEN2_ACTIVE, AWAY_PEN2_INACTIVE
         ))
 
-        # CHANGED: Send all penalty updates in one batch
+        # CHANGED: Send all updates in one batch
         update_vmix_fields_batch(all_updates)
+        
+        # CHANGED: Debug output to show penalty status with image info
+        print(f"[PENALTIES] Home P1: {home_p1['HPP1-active']} ({home_p1['HPP1-Time']}) -> {os.path.basename(HOME_PEN1_ACTIVE if home_p1['HPP1-active'] else HOME_PEN1_INACTIVE)}")
+        print(f"[PENALTIES] Home P2: {home_p2['HPP2-active']} ({home_p2['HPP2-Time']}) -> {os.path.basename(HOME_PEN2_ACTIVE if home_p2['HPP2-active'] else HOME_PEN2_INACTIVE)}")
+        print(f"[PENALTIES] Away P1: {guest_p1['GPP1-active']} ({guest_p1['GPP1-Time']}) -> {os.path.basename(AWAY_PEN1_ACTIVE if guest_p1['GPP1-active'] else AWAY_PEN1_INACTIVE)}")
+        print(f"[PENALTIES] Away P2: {guest_p2['GPP2-active']} ({guest_p2['GPP2-Time']}) -> {os.path.basename(AWAY_PEN2_ACTIVE if guest_p2['GPP2-active'] else AWAY_PEN2_INACTIVE)}")
 
     except Exception as e:
         print("[vMix] Fehler beim Update der Strafen:", e)
-
-# REMOVED: set_penalty_color function is now integrated into prepare_penalty_updates
 
 # === Utility ===
 def calculate_lrc(frame):
@@ -410,7 +438,7 @@ def process_message_by_type(message):
                 status["score"]["home"],
                 status["score"]["guest"]
             )
-            # CHANGED: Removed duplicate penalty updates - they're now handled in the main flow
+            # CHANGED: Update penalties using individual image switching
             update_vmix_penalties()
 
         return f"[Scorepad] ⏱ {status['MatchClock']['time']} | 🏒 Drittel {period} | 🏠 {scorehome} : {scoreguest}"
@@ -425,7 +453,7 @@ def process_message_by_type(message):
         status["Penalties"]["HomeTeam"]["Player1"] = {"HPP1-active": h1_code, "HPP1-Time": h1_time}
         status["Penalties"]["HomeTeam"]["Player2"] = {"HPP2-active": h2_code, "HPP2-Time": h2_time}
         
-        # CHANGED: Use optimized batch update
+        # CHANGED: Use individual image switching for penalty updates
         update_vmix_penalties()
         return "Updated Home Penalties"
 
@@ -439,7 +467,7 @@ def process_message_by_type(message):
         status["Penalties"]["GuestTeam"]["Player1"] = {"GPP1-active": g1_code, "GPP1-Time": g1_time}
         status["Penalties"]["GuestTeam"]["Player2"] = {"GPP2-active": g2_code, "GPP2-Time": g2_time}
         
-        # CHANGED: Use optimized batch update
+        # CHANGED: Use individual image switching for penalty updates
         update_vmix_penalties()
         return "Updated Guest Penalties"
 
@@ -480,6 +508,26 @@ def start_tcp_server():
     server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server_socket.bind((host, port))
     server_socket.listen(1)
+
+    # CHANGED: Check if all individual image files exist at startup
+    if USE_VMIX:
+        print(f"[GRAPHICS] Looking for penalty images in: {GRAPHICS_FOLDER}")
+        penalty_images = [
+            ("Home Penalty 1 Active", HOME_PEN1_ACTIVE),
+            ("Home Penalty 1 Inactive", HOME_PEN1_INACTIVE),
+            ("Home Penalty 2 Active", HOME_PEN2_ACTIVE),
+            ("Home Penalty 2 Inactive", HOME_PEN2_INACTIVE),
+            ("Away Penalty 1 Active", AWAY_PEN1_ACTIVE),
+            ("Away Penalty 1 Inactive", AWAY_PEN1_INACTIVE),
+            ("Away Penalty 2 Active", AWAY_PEN2_ACTIVE),
+            ("Away Penalty 2 Inactive", AWAY_PEN2_INACTIVE)
+        ]
+        
+        for name, path in penalty_images:
+            if os.path.exists(path):
+                print(f"[GRAPHICS] ✓ {name}: {os.path.basename(path)}")
+            else:
+                print(f"[GRAPHICS] ✗ {name}: MISSING - {os.path.basename(path)}")
 
     threading.Thread(target=message_receiver, args=(server_socket,), daemon=True).start()
     threading.Thread(target=message_processor, daemon=True).start()
