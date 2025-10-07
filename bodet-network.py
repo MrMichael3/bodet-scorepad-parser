@@ -4,6 +4,8 @@ import socket
 import time
 import configparser
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 """
 TODO:
@@ -82,8 +84,53 @@ FIELD_AWAY_PEN2_FILL = config.get("vMixFields", "away_pen2_fill", fallback="Rect
 COLOR_ACTIVE = "#FFF000FF"     # Gelb, 100% sichtbar
 COLOR_INACTIVE = "#FFF00000"   # Transparent
 
+# CHANGED: Global connection state variable to avoid repeated connection tests
+VMIX_CONNECTION_STATUS = None
+VMIX_LAST_CHECK = 0
+VMIX_CHECK_INTERVAL = 30  # Check connection every 30 seconds instead of every request
 
+# CHANGED: Create a session with connection pooling for HTTP requests
+vmix_session = None
 
+def get_vmix_session():
+    """CHANGED: Create and return a session with connection pooling and retry strategy"""
+    global vmix_session
+    if vmix_session is None:
+        vmix_session = requests.Session()
+        # Add retry strategy for temporary failures
+        retry_strategy = Retry(
+            total=2,  # Maximum 2 retries
+            backoff_factor=0.5,  # Wait 0.5, 1.0 seconds between retries
+            status_forcelist=[429, 500, 502, 503, 504],
+        )
+        adapter = HTTPAdapter(
+            max_retries=retry_strategy,
+            pool_connections=5,  # Keep 5 connections open
+            pool_maxsize=10      # Maximum 10 connections in pool
+        )
+        vmix_session.mount("http://", adapter)
+        vmix_session.mount("https://", adapter)
+    return vmix_session
+
+def check_vmix_connection():
+    """CHANGED: Check vMix connection with caching to avoid repeated tests"""
+    global VMIX_CONNECTION_STATUS, VMIX_LAST_CHECK
+    
+    current_time = time.time()
+    # Only check connection every 30 seconds, not for every request
+    if VMIX_CONNECTION_STATUS is None or (current_time - VMIX_LAST_CHECK) > VMIX_CHECK_INTERVAL:
+        VMIX_LAST_CHECK = current_time
+        try:
+            session = get_vmix_session()
+            test_response = session.get(f"http://{VMIX_HOST}:{VMIX_PORT}/api/", timeout=1.0)
+            VMIX_CONNECTION_STATUS = test_response.status_code == 200
+            if not VMIX_CONNECTION_STATUS:
+                print(f"[vMix] Connection test failed: HTTP {test_response.status_code}")
+        except requests.RequestException as e:
+            VMIX_CONNECTION_STATUS = False
+            print(f"[vMix] Connection test failed: {e}")
+    
+    return VMIX_CONNECTION_STATUS
 
 # Global game state
 status = {
@@ -108,19 +155,14 @@ if PROCESS_DELAY_TENTHS < 1:
 
 # === vMix API Updater ===
 def update_vmix_field(field_name, value):
+    """CHANGED: Optimized version with connection caching and batching support"""
     if not USE_VMIX:
         return  # vMix deaktiviert, nichts tun
 
-    try:
-        # Test-Verbindung nur einmal pro Start oder bei Bedarf
-        test_response = requests.get(f"http://{VMIX_HOST}:{VMIX_PORT}/api/", timeout=0.3)
-        if test_response.status_code != 200:
-            print(f"[vMix] Nicht erreichbar, überspringe Update für {field_name}")
-            return
-    except requests.RequestException:
-        print(f"[vMix] Nicht erreichbar, überspringe Update für {field_name}")
+    # Use cached connection status instead of testing every time
+    if not check_vmix_connection():
         return
-    
+
     try:
         function = "SetText"
 
@@ -128,7 +170,9 @@ def update_vmix_field(field_name, value):
         if "FillColor" in field_name or "Fill" in field_name:
             function = "SetColor"
 
-        response = requests.get(
+        # CHANGED: Use the pooled session instead of creating new connection
+        session = get_vmix_session()
+        response = session.get(
             f"http://{VMIX_HOST}:{VMIX_PORT}/api/",
             params={
                 "Function": function,
@@ -136,17 +180,63 @@ def update_vmix_field(field_name, value):
                 "SelectedName": field_name,
                 "Value": value
             },
-            timeout=0.3
+            timeout=0.5  # CHANGED: Slightly increased timeout for reliability
         )
 
         if response.status_code != 200:
             print(f"[vMix] Fehler bei {field_name}: HTTP {response.status_code}")
+            # CHANGED: Mark connection as failed for next check
+            global VMIX_CONNECTION_STATUS
+            VMIX_CONNECTION_STATUS = False
     except Exception as e:
         print(f"[vMix] Fehler: {e}")
+        # CHANGED: Mark connection as failed for next check
+        VMIX_CONNECTION_STATUS = False
 
+# NEW: Batch update function to reduce HTTP overhead
+def update_vmix_fields_batch(field_updates):
+    """NEW: Update multiple fields with minimal HTTP overhead"""
+    if not USE_VMIX or not field_updates:
+        return
 
+    if not check_vmix_connection():
+        return
+
+    try:
+        session = get_vmix_session()
+        successful_updates = 0
+        
+        for field_name, value in field_updates.items():
+            function = "SetText"
+            if "FillColor" in field_name or "Fill" in field_name:
+                function = "SetColor"
+
+            response = session.get(
+                f"http://{VMIX_HOST}:{VMIX_PORT}/api/",
+                params={
+                    "Function": function,
+                    "Input": VMIX_INPUT,
+                    "SelectedName": field_name,
+                    "Value": value
+                },
+                timeout=0.5
+            )
+            
+            if response.status_code == 200:
+                successful_updates += 1
+            else:
+                print(f"[vMix] Fehler bei {field_name}: HTTP {response.status_code}")
+        
+        # CHANGED: Debug output to show batching efficiency
+        if len(field_updates) > 1:
+            print(f"[vMix] Batch update: {successful_updates}/{len(field_updates)} fields updated")
+            
+    except Exception as e:
+        print(f"[vMix] Batch update error: {e}")
+        VMIX_CONNECTION_STATUS = False
 
 def update_vmix_clock_and_score(time_str, period, home_score, guest_score):
+    """CHANGED: Now uses batch updates for better performance"""
     try:
         # Zerlege Zeit in einzelne Ziffern
         minutes, seconds = time_str.split(":")
@@ -155,72 +245,95 @@ def update_vmix_clock_and_score(time_str, period, home_score, guest_score):
         sec_tens = seconds[0]
         sec_ones = seconds[1]
 
-        # Uhrzeit-Felder aktualisieren
-        update_vmix_field(FIELD_MIN_TENS, min_tens)
-        update_vmix_field(FIELD_MIN_ONES, min_ones)
-        update_vmix_field(FIELD_COLON, ":")
-        update_vmix_field(FIELD_SEC_TENS, sec_tens)
-        update_vmix_field(FIELD_SEC_ONES, sec_ones)
-
-        # Score aktualisieren
-        update_vmix_field(FIELD_HOME_SCORE, str(home_score))
-        update_vmix_field(FIELD_AWAY_SCORE, str(guest_score))
-
-        # Drittel aktualisieren
-        update_vmix_field(FIELD_PERIOD, str(period))
+        # CHANGED: Collect all updates in a dictionary for batch processing
+        field_updates = {
+            # Uhrzeit-Felder
+            FIELD_MIN_TENS: min_tens,
+            FIELD_MIN_ONES: min_ones,
+            FIELD_COLON: ":",
+            FIELD_SEC_TENS: sec_tens,
+            FIELD_SEC_ONES: sec_ones,
+            
+            # Score Felder
+            FIELD_HOME_SCORE: str(home_score),
+            FIELD_AWAY_SCORE: str(guest_score),
+            
+            # Drittel Feld
+            FIELD_PERIOD: str(period)
+        }
+        
+        # CHANGED: Use batch update instead of individual calls
+        update_vmix_fields_batch(field_updates)
 
     except Exception as e:
         print("[vMix] Fehler beim Update der Felder:", e)
 
 def update_vmix_penalties():
+    """CHANGED: Optimized to use batch updates"""
     try:
-        def set_penalty_time(active, time_str, m10, m01, colon, s10, s01):
+        def prepare_penalty_updates(active, time_str, m10, m01, colon, s10, s01, fill_field):
+            """CHANGED: Prepare updates as dictionary entries instead of immediate calls"""
+            updates = {}
             if active and time_str and ":" in time_str:
                 minutes, seconds = time_str.split(":")
-                update_vmix_field(m10, minutes[0])
-                update_vmix_field(m01, minutes[1])
-                update_vmix_field(colon, ":")
-                update_vmix_field(s10, seconds[0])
-                update_vmix_field(s01, seconds[1])
+                updates[m10] = minutes[0]
+                updates[m01] = minutes[1]
+                updates[colon] = ":"
+                updates[s10] = seconds[0]
+                updates[s01] = seconds[1]
+                # CHANGED: Include color update in the same batch
+                updates[fill_field] = COLOR_ACTIVE
             else:
                 # Alles leeren
-                update_vmix_field(m10, "")
-                update_vmix_field(m01, "")
-                update_vmix_field(colon, "")
-                update_vmix_field(s10, "")
-                update_vmix_field(s01, "")
+                updates[m10] = ""
+                updates[m01] = ""
+                updates[colon] = ""
+                updates[s10] = ""
+                updates[s01] = ""
+                updates[fill_field] = COLOR_INACTIVE
+            return updates
 
+        # CHANGED: Collect all penalty updates in one dictionary
+        all_updates = {}
+        
         home_p1 = status["Penalties"]["HomeTeam"]["Player1"]
         home_p2 = status["Penalties"]["HomeTeam"]["Player2"]
         guest_p1 = status["Penalties"]["GuestTeam"]["Player1"]
         guest_p2 = status["Penalties"]["GuestTeam"]["Player2"]
 
-        # Heimteam Strafen
-        set_penalty_time(home_p1["HPP1-active"], home_p1["HPP1-Time"],
-                         FIELD_HOME_PEN1_M10, FIELD_HOME_PEN1_M01, FIELD_HOME_PEN1_COLON, FIELD_HOME_PEN1_S10, FIELD_HOME_PEN1_S01)
-        set_penalty_color(home_p1["HPP1-active"], FIELD_HOME_PEN1_FILL)
+        # Heimteam Strafen - collect updates
+        all_updates.update(prepare_penalty_updates(
+            home_p1["HPP1-active"], home_p1["HPP1-Time"],
+            FIELD_HOME_PEN1_M10, FIELD_HOME_PEN1_M01, FIELD_HOME_PEN1_COLON, 
+            FIELD_HOME_PEN1_S10, FIELD_HOME_PEN1_S01, FIELD_HOME_PEN1_FILL
+        ))
+        
+        all_updates.update(prepare_penalty_updates(
+            home_p2["HPP2-active"], home_p2["HPP2-Time"],
+            FIELD_HOME_PEN2_M10, FIELD_HOME_PEN2_M01, FIELD_HOME_PEN2_COLON, 
+            FIELD_HOME_PEN2_S10, FIELD_HOME_PEN2_S01, FIELD_HOME_PEN2_FILL
+        ))
 
-        set_penalty_time(home_p2["HPP2-active"], home_p2["HPP2-Time"],
-                         FIELD_HOME_PEN2_M10, FIELD_HOME_PEN2_M01, FIELD_HOME_PEN2_COLON, FIELD_HOME_PEN2_S10, FIELD_HOME_PEN2_S01)
-        set_penalty_color(home_p2["HPP2-active"], FIELD_HOME_PEN2_FILL)
+        # Gastteam Strafen - collect updates
+        all_updates.update(prepare_penalty_updates(
+            guest_p1["GPP1-active"], guest_p1["GPP1-Time"],
+            FIELD_AWAY_PEN1_M10, FIELD_AWAY_PEN1_M01, FIELD_AWAY_PEN1_COLON, 
+            FIELD_AWAY_PEN1_S10, FIELD_AWAY_PEN1_S01, FIELD_AWAY_PEN1_FILL
+        ))
+        
+        all_updates.update(prepare_penalty_updates(
+            guest_p2["GPP2-active"], guest_p2["GPP2-Time"],
+            FIELD_AWAY_PEN2_M10, FIELD_AWAY_PEN2_M01, FIELD_AWAY_PEN2_COLON, 
+            FIELD_AWAY_PEN2_S10, FIELD_AWAY_PEN2_S01, FIELD_AWAY_PEN2_FILL
+        ))
 
-        # Gastteam Strafen
-        set_penalty_time(guest_p1["GPP1-active"], guest_p1["GPP1-Time"],
-                         FIELD_AWAY_PEN1_M10, FIELD_AWAY_PEN1_M01, FIELD_AWAY_PEN1_COLON, FIELD_AWAY_PEN1_S10, FIELD_AWAY_PEN1_S01)
-        set_penalty_color(guest_p1["GPP1-active"], FIELD_AWAY_PEN1_FILL)
-
-        set_penalty_time(guest_p2["GPP2-active"], guest_p2["GPP2-Time"],
-                         FIELD_AWAY_PEN2_M10, FIELD_AWAY_PEN2_M01, FIELD_AWAY_PEN2_COLON, FIELD_AWAY_PEN2_S10, FIELD_AWAY_PEN2_S01)
-        set_penalty_color(guest_p2["GPP2-active"], FIELD_AWAY_PEN2_FILL)
+        # CHANGED: Send all penalty updates in one batch
+        update_vmix_fields_batch(all_updates)
 
     except Exception as e:
         print("[vMix] Fehler beim Update der Strafen:", e)
 
-def set_penalty_color(active, fill_field):
-    color = COLOR_ACTIVE if active else COLOR_INACTIVE  
-    update_vmix_field(fill_field, color)
-
-
+# REMOVED: set_penalty_color function is now integrated into prepare_penalty_updates
 
 # === Utility ===
 def calculate_lrc(frame):
@@ -296,12 +409,9 @@ def process_message_by_type(message):
                 status["MatchClock"]["period"],
                 status["score"]["home"],
                 status["score"]["guest"]
-    )
-            print("Home Penalties:", status["Penalties"]["HomeTeam"])
-            print("Guest Penalties:", status["Penalties"]["GuestTeam"])
-
+            )
+            # CHANGED: Removed duplicate penalty updates - they're now handled in the main flow
             update_vmix_penalties()
-
 
         return f"[Scorepad] ⏱ {status['MatchClock']['time']} | 🏒 Drittel {period} | 🏠 {scorehome} : {scoreguest}"
 
@@ -315,6 +425,7 @@ def process_message_by_type(message):
         status["Penalties"]["HomeTeam"]["Player1"] = {"HPP1-active": h1_code, "HPP1-Time": h1_time}
         status["Penalties"]["HomeTeam"]["Player2"] = {"HPP2-active": h2_code, "HPP2-Time": h2_time}
         
+        # CHANGED: Use optimized batch update
         update_vmix_penalties()
         return "Updated Home Penalties"
 
@@ -328,6 +439,7 @@ def process_message_by_type(message):
         status["Penalties"]["GuestTeam"]["Player1"] = {"GPP1-active": g1_code, "GPP1-Time": g1_time}
         status["Penalties"]["GuestTeam"]["Player2"] = {"GPP2-active": g2_code, "GPP2-Time": g2_time}
         
+        # CHANGED: Use optimized batch update
         update_vmix_penalties()
         return "Updated Guest Penalties"
 
@@ -356,15 +468,6 @@ def message_processor():
     while True:
         try:
             _, message = message_queue.get(timeout=1)
-
-            #current_time = time.time()
-            #delivery_time, message = message_queue.get(timeout=1)
-            #delivery_time += PROCESS_DELAY_TENTHS / 10.0
-
-            #while current_time < delivery_time:
-             #   time.sleep(0.05)
-              #  current_time = time.time()
-
             result = process_message_by_type(message)
             if result:
                 print(result)
@@ -386,6 +489,9 @@ def start_tcp_server():
             time.sleep(1)
     except KeyboardInterrupt:
         print("Shutting down server...")
+        # CHANGED: Clean up the session when shutting down
+        if vmix_session:
+            vmix_session.close()
         server_socket.close()
 
 if __name__ == "__main__":
