@@ -9,13 +9,8 @@ from urllib3.util.retry import Retry
 
 """
 TODO:
-    - strafen hintergründe einfügen
-    - cmd öffnen wenn programm läuft
     - stream deck button
     - unnötiges löschen
-    - prüfen wie stabil es läuft
-    - delay verringern 
-
 """
 
 # Load configuration from file
@@ -25,10 +20,7 @@ config.read("config.ini")
 # Server config
 host = config.get("Server", "host", fallback="0.0.0.0")
 port = config.getint("Server", "port", fallback=4001)
-log_filename_base = config.get("Logging", "MESSAGE_LOG_FILE", fallback="all_messages")
-timestamp = time.strftime('%Y%m%d_%H%M%S')
-MESSAGE_LOG_FILE = f"{log_filename_base}_{timestamp}.bin"
-ENABLE_SAVE_MESSAGES = config.getboolean("Logging", "ENABLE_SAVE_MESSAGES", fallback=True)
+ENABLE_SAVE_MESSAGES = False  # Logging disabled
 PROCESS_DELAY_TENTHS = config.getint("Processing", "PROCESS_DELAY_TENTHS", fallback=50)
 
 # vMix config
@@ -88,6 +80,11 @@ COLOR_INACTIVE = "#FFF00000"   # Transparent
 VMIX_CONNECTION_STATUS = None
 VMIX_LAST_CHECK = 0
 VMIX_CHECK_INTERVAL = 30  # Check connection every 30 seconds instead of every request
+
+PENALTY_BG_HOME1 = "penalty-background-home1"
+PENALTY_BG_HOME2 = "penalty-background-home2" 
+PENALTY_BG_AWAY1 = "penalty-background-away1"
+PENALTY_BG_AWAY2 = "penalty-background-away2"
 
 # CHANGED: Create a session with connection pooling for HTTP requests
 vmix_session = None
@@ -269,7 +266,7 @@ def update_vmix_clock_and_score(time_str, period, home_score, guest_score):
         print("[vMix] Fehler beim Update der Felder:", e)
 
 def update_vmix_penalties():
-    """CHANGED: Optimized to use batch updates"""
+    """CHANGED: Optimized to use batch updates and now includes penalty background updates"""
     try:
         def prepare_penalty_updates(active, time_str, m10, m01, colon, s10, s01, fill_field):
             """CHANGED: Prepare updates as dictionary entries instead of immediate calls"""
@@ -293,9 +290,32 @@ def update_vmix_penalties():
                 updates[fill_field] = COLOR_INACTIVE
             return updates
 
+        # NEW: Function to update penalty backgrounds
+        def update_penalty_background(active, data_source_name):
+            """NEW: Update penalty background active/inactive state"""
+            if not USE_VMIX:
+                return
+                
+            # Row 0 = inactive, Row 1 = active
+            row_to_select = 1 if active else 0
+            
+            try:
+                session = get_vmix_session()
+                response = session.get(
+                    f"http://{VMIX_HOST}:{VMIX_PORT}/api/",
+                    params={
+                        "Function": "DataSourceSelectRow",
+                        "Value": f"{data_source_name},,{row_to_select}"
+                    },
+                    timeout=0.5
+                )
+                if response.status_code != 200:
+                    print(f"[vMix] Fehler bei Background {data_source_name}: HTTP {response.status_code}")
+            except Exception as e:
+                print(f"[vMix] Fehler bei Background Update {data_source_name}: {e}")
+
         # CHANGED: Collect all penalty updates in one dictionary
         all_updates = {}
-        
         home_p1 = status["Penalties"]["HomeTeam"]["Player1"]
         home_p2 = status["Penalties"]["HomeTeam"]["Player2"]
         guest_p1 = status["Penalties"]["GuestTeam"]["Player1"]
@@ -304,36 +324,43 @@ def update_vmix_penalties():
         # Heimteam Strafen - collect updates
         all_updates.update(prepare_penalty_updates(
             home_p1["HPP1-active"], home_p1["HPP1-Time"],
-            FIELD_HOME_PEN1_M10, FIELD_HOME_PEN1_M01, FIELD_HOME_PEN1_COLON, 
+            FIELD_HOME_PEN1_M10, FIELD_HOME_PEN1_M01, FIELD_HOME_PEN1_COLON,
             FIELD_HOME_PEN1_S10, FIELD_HOME_PEN1_S01, FIELD_HOME_PEN1_FILL
         ))
         
         all_updates.update(prepare_penalty_updates(
             home_p2["HPP2-active"], home_p2["HPP2-Time"],
-            FIELD_HOME_PEN2_M10, FIELD_HOME_PEN2_M01, FIELD_HOME_PEN2_COLON, 
+            FIELD_HOME_PEN2_M10, FIELD_HOME_PEN2_M01, FIELD_HOME_PEN2_COLON,
             FIELD_HOME_PEN2_S10, FIELD_HOME_PEN2_S01, FIELD_HOME_PEN2_FILL
         ))
 
         # Gastteam Strafen - collect updates
         all_updates.update(prepare_penalty_updates(
             guest_p1["GPP1-active"], guest_p1["GPP1-Time"],
-            FIELD_AWAY_PEN1_M10, FIELD_AWAY_PEN1_M01, FIELD_AWAY_PEN1_COLON, 
+            FIELD_AWAY_PEN1_M10, FIELD_AWAY_PEN1_M01, FIELD_AWAY_PEN1_COLON,
             FIELD_AWAY_PEN1_S10, FIELD_AWAY_PEN1_S01, FIELD_AWAY_PEN1_FILL
         ))
         
         all_updates.update(prepare_penalty_updates(
             guest_p2["GPP2-active"], guest_p2["GPP2-Time"],
-            FIELD_AWAY_PEN2_M10, FIELD_AWAY_PEN2_M01, FIELD_AWAY_PEN2_COLON, 
+            FIELD_AWAY_PEN2_M10, FIELD_AWAY_PEN2_M01, FIELD_AWAY_PEN2_COLON,
             FIELD_AWAY_PEN2_S10, FIELD_AWAY_PEN2_S01, FIELD_AWAY_PEN2_FILL
         ))
 
         # CHANGED: Send all penalty updates in one batch
         update_vmix_fields_batch(all_updates)
+        
+        # NEW: Update penalty backgrounds based on active status
+        # Update home penalty backgrounds
+        update_penalty_background(home_p1["HPP1-active"], PENALTY_BG_HOME1)
+        update_penalty_background(home_p2["HPP2-active"], PENALTY_BG_HOME2)
+        
+        # Update away penalty backgrounds  
+        update_penalty_background(guest_p1["GPP1-active"], PENALTY_BG_AWAY1)
+        update_penalty_background(guest_p2["GPP2-active"], PENALTY_BG_AWAY2)
 
     except Exception as e:
         print("[vMix] Fehler beim Update der Strafen:", e)
-
-# REMOVED: set_penalty_color function is now integrated into prepare_penalty_updates
 
 # === Utility ===
 def calculate_lrc(frame):
@@ -358,7 +385,6 @@ def interpret_byte(byte):
 def determine_penalty_code(value):
     return 0 if value <= 128 else 1
 
-
 def process_data(data):
     messages = []
     current_message = []
@@ -375,11 +401,6 @@ def process_data(data):
                 messages.append(current_message)
                 collecting = False
     return messages
-
-def save_message_to_file(message):
-    if ENABLE_SAVE_MESSAGES:
-        with open(MESSAGE_LOG_FILE, "ab") as file:
-            file.write(bytes(message))
 
 def process_message_by_type(message):
     global status
@@ -448,8 +469,6 @@ def process_message_by_type(message):
 # === Threads ===
 def message_receiver(server_socket):
     print(f"Listening for TCP connections on {host}:{port}...")
-    if ENABLE_SAVE_MESSAGES:
-        print(f"Logging to: {MESSAGE_LOG_FILE}")
 
     while True:
         client_socket, addr = server_socket.accept()
@@ -459,7 +478,6 @@ def message_receiver(server_socket):
             while data:
                 messages = process_data(data)
                 for message in messages:
-                    save_message_to_file(message)
                     delivery_time = time.time()
                     message_queue.put((delivery_time, message))
                 data = client_socket.recv(1024)
@@ -495,4 +513,14 @@ def start_tcp_server():
         server_socket.close()
 
 if __name__ == "__main__":
+    # Print welcome message
+    print("=" * 60)
+    print("BODET Network Interface - Running")
+    print("=" * 60)
+    print(f"Server: {host}:{port}")
+    print(f"vMix: {'Enabled' if USE_VMIX else 'Disabled'}")
+    if USE_VMIX:
+        print(f"vMix Target: {VMIX_HOST}:{VMIX_PORT} - Input: {VMIX_INPUT}")
+    print("Press Ctrl+C to stop the server")
+    print("=" * 60)
     start_tcp_server()
